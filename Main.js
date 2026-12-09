@@ -25,15 +25,9 @@
                 const result = {};
 
                 value.forEach((item, key) => {
-                    if (item instanceof File) {
-                        result[key] = {
-                            file: item.name,
-                            type: item.type,
-                            size: item.size
-                        };
-                    } else {
-                        result[key] = item;
-                    }
+                    result[key] = item instanceof File
+                        ? { file: item.name, type: item.type, size: item.size }
+                        : item;
                 });
 
                 return JSON.stringify(result, null, 2);
@@ -107,7 +101,7 @@
                 method: data.method,
                 url: data.url,
                 requestHeaders: data.requestHeaders || {},
-                requestPayload: data.requestPayload || "(none)",
+                requestPayload: data.requestPayload,
                 response: null
             };
 
@@ -219,46 +213,39 @@
                 );
 
                 const started = performance.now();
+                const originalArgs = arguments;
+                const originalThis = this;
 
-                // Display the request immediately.
-                const entry = monitor.createRequest({
-                    type: "fetch",
-                    method: method,
-                    url: url,
-                    requestHeaders: headers,
-                    requestPayload: init && init.body !== undefined
-                        ? monitor.format(init.body)
-                        : "(none)"
-                });
-
-                // Read Request-object payloads asynchronously.
-                monitor.getFetchBody(input, init).then(body => {
-                    entry.requestPayload = body;
-                });
-
-                let promise;
-
-                try {
-                    promise = monitor.originals.fetch.apply(this, arguments);
-                } catch (error) {
-                    monitor.captureFetchError(entry, error, started);
-                    throw error;
-                }
-
-                promise.then(
-                    response => {
-                        monitor.captureFetchResponse(
-                            entry, response, started
-                        );
-                    },
-                    error => {
-                        monitor.captureFetchError(
-                            entry, error, started
-                        );
-                    }
+                // Start the actual request immediately.
+                const networkPromise = monitor.originals.fetch.apply(
+                    originalThis, originalArgs
                 );
 
-                return promise;
+                // Read payload and display it when available.
+                monitor.getFetchBody(input, init).then(body => {
+                    const entry = monitor.createRequest({
+                        type: "fetch",
+                        method: method,
+                        url: url,
+                        requestHeaders: headers,
+                        requestPayload: body
+                    });
+
+                    networkPromise.then(
+                        response => {
+                            monitor.captureFetchResponse(
+                                entry, response, started
+                            );
+                        },
+                        error => {
+                            monitor.captureFetchError(
+                                entry, error, started
+                            );
+                        }
+                    );
+                });
+
+                return networkPromise;
             };
 
             // =========================
@@ -355,10 +342,8 @@
                 const index = line.indexOf(":");
 
                 if (index > 0) {
-                    const key = line.slice(0, index).trim();
-                    const value = line.slice(index + 1).trim();
-
-                    result[key] = value;
+                    result[line.slice(0, index).trim()] =
+                        line.slice(index + 1).trim();
                 }
             });
 
@@ -366,11 +351,6 @@
         },
 
         getResponses() {
-            if (!this.requests.length) {
-                console.log("[NetworkMonitor] No requests captured.");
-                return [];
-            }
-
             const completed = this.requests.filter(
                 request => request.response !== null
             );
