@@ -17,7 +17,6 @@
 
         originals: {},
 
-        // Format data for readable console output.
         format(value) {
             if (value === undefined) return "(none)";
             if (value === null) return "null";
@@ -58,7 +57,6 @@
             }
         },
 
-        // Convert request headers into an object.
         getHeaders(headers) {
             const result = {};
 
@@ -79,7 +77,6 @@
             return result;
         },
 
-        // Check endpoint filters.
         matches(url) {
             const endpoints = this.options.endpoints;
 
@@ -102,7 +99,6 @@
             });
         },
 
-        // Create a request entry.
         createRequest(data) {
             const entry = {
                 id: this.nextId++,
@@ -135,7 +131,6 @@
             return entry;
         },
 
-        // Read a Fetch Request body without consuming it.
         async getFetchBody(input, init) {
             if (init && init.body !== undefined) {
                 return this.format(init.body);
@@ -152,7 +147,6 @@
             return "(none)";
         },
 
-        // Capture a Fetch response silently.
         async captureFetchResponse(entry, response, started) {
             let payload = "(unable to read response)";
 
@@ -169,7 +163,6 @@
             };
         },
 
-        // Capture a failed Fetch request.
         captureFetchError(entry, error, started) {
             entry.response = {
                 status: 0,
@@ -227,7 +220,7 @@
 
                 const started = performance.now();
 
-                // Create the request immediately.
+                // Display the request immediately.
                 const entry = monitor.createRequest({
                     type: "fetch",
                     method: method,
@@ -235,10 +228,10 @@
                     requestHeaders: headers,
                     requestPayload: init && init.body !== undefined
                         ? monitor.format(init.body)
-                        : "(reading request payload...)"
+                        : "(none)"
                 });
 
-                // Resolve the payload in the background.
+                // Read Request-object payloads asynchronously.
                 monitor.getFetchBody(input, init).then(body => {
                     entry.requestPayload = body;
                 });
@@ -252,7 +245,6 @@
                     throw error;
                 }
 
-                // Capture the response without changing the returned promise.
                 promise.then(
                     response => {
                         monitor.captureFetchResponse(
@@ -354,7 +346,6 @@
             );
         },
 
-        // Convert XHR headers into an object.
         parseXHRHeaders(headers) {
             const result = {};
 
@@ -374,7 +365,6 @@
             return result;
         },
 
-        // Display captured responses when requested.
         getResponses() {
             if (!this.requests.length) {
                 console.log("[NetworkMonitor] No requests captured.");
@@ -429,7 +419,6 @@
             }));
         },
 
-        // Restore original browser functions.
         stop() {
             if (!this.active) {
                 console.warn("[NetworkMonitor] Not running.");
