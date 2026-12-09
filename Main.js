@@ -1,31 +1,54 @@
 
 (function () {
-    if (window.NetworkLogger) {
-        console.log("NetworkLogger is already loaded.");
+    if (window.NetworkMonitor) {
+        console.warn("[NetworkMonitor] Already loaded.");
         return;
     }
 
-    const NetworkLogger = {
+    const NetworkMonitor = {
         active: false,
+        requests: [],
+        nextId: 1,
+
         options: {
             endpoints: [],
             caseSensitive: false
         },
 
-        requests: [],
+        originals: {},
 
-        originalFetch: null,
-        originalXHROpen: null,
-        originalXHRSend: null,
-        originalXHRSetHeader: null,
-
-        // Convert values into readable text.
+        // Format data for readable console output.
         format(value) {
             if (value === undefined) return "(none)";
             if (value === null) return "null";
 
-            if (typeof value === "string") {
-                return value;
+            if (typeof FormData !== "undefined" && value instanceof FormData) {
+                const result = {};
+
+                value.forEach((item, key) => {
+                    if (item instanceof File) {
+                        result[key] = {
+                            file: item.name,
+                            type: item.type,
+                            size: item.size
+                        };
+                    } else {
+                        result[key] = item;
+                    }
+                });
+
+                return JSON.stringify(result, null, 2);
+            }
+
+            if (typeof URLSearchParams !== "undefined" &&
+                value instanceof URLSearchParams) {
+                return value.toString();
+            }
+
+            if (typeof value === "string") return value;
+
+            if (value instanceof ArrayBuffer) {
+                return "[ArrayBuffer: " + value.byteLength + " bytes]";
             }
 
             try {
@@ -35,7 +58,7 @@
             }
         },
 
-        // Convert Headers into an ordinary object.
+        // Convert request headers into an object.
         getHeaders(headers) {
             const result = {};
 
@@ -56,13 +79,11 @@
             return result;
         },
 
-        // Determine whether a URL matches our filters.
+        // Check endpoint filters.
         matches(url) {
             const endpoints = this.options.endpoints;
 
-            if (!endpoints || endpoints.length === 0) {
-                return true;
-            }
+            if (!endpoints.length) return true;
 
             let target = String(url);
 
@@ -81,21 +102,25 @@
             });
         },
 
-        // Save and display a captured request.
-        log(data) {
+        // Create a request entry.
+        createRequest(data) {
             const entry = {
-                id: this.requests.length + 1,
+                id: this.nextId++,
                 timestamp: new Date().toISOString(),
-                ...data
+                type: data.type,
+                method: data.method,
+                url: data.url,
+                requestHeaders: data.requestHeaders || {},
+                requestPayload: data.requestPayload || "(none)",
+                response: null
             };
 
             this.requests.push(entry);
 
-            const failed = !entry.status || entry.status >= 400;
-
             console.groupCollapsed(
-                `%c[NetworkLogger] ${entry.method} ${entry.status || "ERROR"} ${entry.url}`,
-                `color: ${failed ? "red" : "green"}; font-weight: bold;`
+                "%c[NetworkMonitor #" + entry.id + "] " +
+                entry.method + " " + entry.url,
+                "color: #3498db; font-weight: bold;"
             );
 
             console.log("Request:", {
@@ -105,28 +130,13 @@
                 payload: entry.requestPayload
             });
 
-            console.log("Response:", {
-                status: entry.status,
-                statusText: entry.statusText,
-                headers: entry.responseHeaders,
-                payload: entry.responsePayload
-            });
-
-            console.log("Duration:", entry.duration + " ms");
-
-            if (entry.error) {
-                console.error("Error:", entry.error);
-            }
-
-            console.log("Complete request:", entry);
-
             console.groupEnd();
 
             return entry;
         },
 
-        // Read a Request body without consuming the original.
-        async getRequestBody(input, init) {
+        // Read a Fetch Request body without consuming it.
+        async getFetchBody(input, init) {
             if (init && init.body !== undefined) {
                 return this.format(init.body);
             }
@@ -135,14 +145,45 @@
                 if (input instanceof Request) {
                     return await input.clone().text();
                 }
-            } catch (e) {}
+            } catch (e) {
+                return "(unable to read request body)";
+            }
 
             return "(none)";
         },
 
+        // Capture a Fetch response silently.
+        async captureFetchResponse(entry, response, started) {
+            let payload = "(unable to read response)";
+
+            try {
+                payload = await response.clone().text();
+            } catch (e) {}
+
+            entry.response = {
+                status: response.status,
+                statusText: response.statusText,
+                headers: this.getHeaders(response.headers),
+                payload: payload,
+                duration: Math.round(performance.now() - started)
+            };
+        },
+
+        // Capture a failed Fetch request.
+        captureFetchError(entry, error, started) {
+            entry.response = {
+                status: 0,
+                statusText: "Network Error",
+                headers: {},
+                payload: "(none)",
+                duration: Math.round(performance.now() - started),
+                error: String(error)
+            };
+        },
+
         start(options = {}) {
             if (this.active) {
-                console.warn("NetworkLogger is already running.");
+                console.warn("[NetworkMonitor] Already running.");
                 return;
             }
 
@@ -151,18 +192,22 @@
                 caseSensitive: options.caseSensitive || false
             };
 
-            // -------------------------
+            const monitor = this;
+
+            // =========================
             // FETCH INTERCEPTION
-            // -------------------------
+            // =========================
 
-            this.originalFetch = window.fetch;
-
-            const logger = this;
+            this.originals.fetch = window.fetch;
 
             window.fetch = function (input, init) {
                 const url = input instanceof Request
                     ? input.url
                     : String(input);
+
+                if (!monitor.matches(url)) {
+                    return monitor.originals.fetch.apply(this, arguments);
+                }
 
                 const method = (
                     init && init.method
@@ -172,7 +217,7 @@
                             : "GET"
                 ).toUpperCase();
 
-                const headers = logger.getHeaders(
+                const headers = monitor.getHeaders(
                     init && init.headers !== undefined
                         ? init.headers
                         : input instanceof Request
@@ -180,145 +225,128 @@
                             : null
                 );
 
-                const shouldLog = logger.matches(url);
                 const started = performance.now();
 
-                const promise = logger.originalFetch.apply(this, arguments);
+                // Create the request immediately.
+                const entry = monitor.createRequest({
+                    type: "fetch",
+                    method: method,
+                    url: url,
+                    requestHeaders: headers,
+                    requestPayload: init && init.body !== undefined
+                        ? monitor.format(init.body)
+                        : "(reading request payload...)"
+                });
 
-                if (shouldLog) {
-                    Promise.all([
-                        logger.getRequestBody(input, init),
-                        promise.then(async response => {
-                            let responseBody;
+                // Resolve the payload in the background.
+                monitor.getFetchBody(input, init).then(body => {
+                    entry.requestPayload = body;
+                });
 
-                            try {
-                                responseBody = await response.clone().text();
-                            } catch (e) {
-                                responseBody = "(unable to read response body)";
-                            }
+                let promise;
 
-                            return {
-                                status: response.status,
-                                statusText: response.statusText,
-                                headers: logger.getHeaders(response.headers),
-                                body: responseBody
-                            };
-                        })
-                    ]).then(([requestBody, response]) => {
-                        logger.log({
-                            type: "fetch",
-                            method,
-                            url,
-                            requestHeaders: headers,
-                            requestPayload: requestBody,
-                            status: response.status,
-                            statusText: response.statusText,
-                            responseHeaders: response.headers,
-                            responsePayload: response.body,
-                            duration: Math.round(
-                                performance.now() - started
-                            )
-                        });
-                    }).catch(error => {
-                        logger.log({
-                            type: "fetch",
-                            method,
-                            url,
-                            requestHeaders: headers,
-                            requestPayload: "(unknown)",
-                            status: 0,
-                            statusText: "Network Error",
-                            responseHeaders: {},
-                            responsePayload: "(none)",
-                            duration: Math.round(
-                                performance.now() - started
-                            ),
-                            error: String(error)
-                        });
-                    });
+                try {
+                    promise = monitor.originals.fetch.apply(this, arguments);
+                } catch (error) {
+                    monitor.captureFetchError(entry, error, started);
+                    throw error;
                 }
+
+                // Capture the response without changing the returned promise.
+                promise.then(
+                    response => {
+                        monitor.captureFetchResponse(
+                            entry, response, started
+                        );
+                    },
+                    error => {
+                        monitor.captureFetchError(
+                            entry, error, started
+                        );
+                    }
+                );
 
                 return promise;
             };
 
-            // -------------------------
+            // =========================
             // XMLHttpRequest INTERCEPTION
-            // -------------------------
+            // =========================
 
             const prototype = XMLHttpRequest.prototype;
 
-            this.originalXHROpen = prototype.open;
-            this.originalXHRSend = prototype.send;
-            this.originalXHRSetHeader = prototype.setRequestHeader;
+            this.originals.xhrOpen = prototype.open;
+            this.originals.xhrSend = prototype.send;
+            this.originals.xhrSetHeader = prototype.setRequestHeader;
 
             prototype.open = function (method, url) {
-                this._networkLogger = {
+                this._networkMonitorData = {
                     method: String(method).toUpperCase(),
                     url: String(url),
-                    headers: {},
-                    started: 0
+                    headers: {}
                 };
 
-                return logger.originalXHROpen.apply(this, arguments);
+                return monitor.originals.xhrOpen.apply(this, arguments);
             };
 
             prototype.setRequestHeader = function (name, value) {
-                if (this._networkLogger) {
-                    this._networkLogger.headers[name] = value;
+                if (this._networkMonitorData) {
+                    this._networkMonitorData.headers[name] = value;
                 }
 
-                return logger.originalXHRSetHeader.apply(this, arguments);
+                return monitor.originals.xhrSetHeader.apply(this, arguments);
             };
 
             prototype.send = function (body) {
                 const xhr = this;
-                const data = xhr._networkLogger;
+                const data = xhr._networkMonitorData;
 
-                if (!data || !logger.matches(data.url)) {
-                    return logger.originalXHRSend.apply(this, arguments);
+                if (!data || !monitor.matches(data.url)) {
+                    return monitor.originals.xhrSend.apply(this, arguments);
                 }
 
-                data.started = performance.now();
+                const started = performance.now();
+
+                const entry = monitor.createRequest({
+                    type: "xhr",
+                    method: data.method,
+                    url: data.url,
+                    requestHeaders: data.headers,
+                    requestPayload: monitor.format(body)
+                });
 
                 xhr.addEventListener("loadend", function () {
-                    let responseBody;
+                    let payload = "(unable to read response)";
 
                     try {
                         if (xhr.responseType === "" ||
                             xhr.responseType === "text") {
-                            responseBody = xhr.responseText;
+                            payload = xhr.responseText;
                         } else {
-                            responseBody = logger.format(xhr.response);
+                            payload = monitor.format(xhr.response);
                         }
-                    } catch (e) {
-                        responseBody = "(unable to read response body)";
-                    }
+                    } catch (e) {}
 
-                    logger.log({
-                        type: "xhr",
-                        method: data.method,
-                        url: data.url,
-                        requestHeaders: data.headers,
-                        requestPayload: logger.format(body),
+                    entry.response = {
                         status: xhr.status,
                         statusText: xhr.statusText,
-                        responseHeaders: logger.parseXHRHeaders(
+                        headers: monitor.parseXHRHeaders(
                             xhr.getAllResponseHeaders()
                         ),
-                        responsePayload: responseBody,
+                        payload: payload,
                         duration: Math.round(
-                            performance.now() - data.started
+                            performance.now() - started
                         )
-                    });
+                    };
                 }, { once: true });
 
-                return logger.originalXHRSend.apply(this, arguments);
+                return monitor.originals.xhrSend.apply(this, arguments);
             };
 
             this.active = true;
 
+            console.log("[NetworkMonitor] Started.");
             console.log(
-                "[NetworkLogger] Started.",
                 "Endpoint filters:",
                 this.options.endpoints.length
                     ? this.options.endpoints
@@ -326,7 +354,7 @@
             );
         },
 
-        // Convert XHR response headers into an object.
+        // Convert XHR headers into an object.
         parseXHRHeaders(headers) {
             const result = {};
 
@@ -338,6 +366,7 @@
                 if (index > 0) {
                     const key = line.slice(0, index).trim();
                     const value = line.slice(index + 1).trim();
+
                     result[key] = value;
                 }
             });
@@ -345,34 +374,83 @@
             return result;
         },
 
+        // Display captured responses when requested.
+        getResponses() {
+            if (!this.requests.length) {
+                console.log("[NetworkMonitor] No requests captured.");
+                return [];
+            }
+
+            const completed = this.requests.filter(
+                request => request.response !== null
+            );
+
+            const pending = this.requests.length - completed.length;
+
+            if (!completed.length) {
+                console.log("[NetworkMonitor] No responses available yet.");
+                return [];
+            }
+
+            completed.forEach(request => {
+                const response = request.response;
+
+                console.groupCollapsed(
+                    "%c[NetworkMonitor #" + request.id + "] " +
+                    response.status + " " + request.method +
+                    " " + request.url,
+                    "color: " +
+                    (response.status >= 400 ? "red" : "green") +
+                    "; font-weight: bold;"
+                );
+
+                console.log("Status:", response.status, response.statusText);
+                console.log("Response headers:", response.headers);
+                console.log("Response payload:", response.payload);
+                console.log("Duration:", response.duration + " ms");
+
+                if (response.error) {
+                    console.error("Error:", response.error);
+                }
+
+                console.groupEnd();
+            });
+
+            console.log(
+                "[NetworkMonitor] Displayed " + completed.length +
+                " responses. Pending: " + pending
+            );
+
+            return completed.map(request => ({
+                id: request.id,
+                method: request.method,
+                url: request.url,
+                ...request.response
+            }));
+        },
+
+        // Restore original browser functions.
         stop() {
-            if (!this.active) return;
+            if (!this.active) {
+                console.warn("[NetworkMonitor] Not running.");
+                return;
+            }
 
-            window.fetch = this.originalFetch;
+            window.fetch = this.originals.fetch;
 
-            XMLHttpRequest.prototype.open = this.originalXHROpen;
-            XMLHttpRequest.prototype.send = this.originalXHRSend;
+            XMLHttpRequest.prototype.open = this.originals.xhrOpen;
+            XMLHttpRequest.prototype.send = this.originals.xhrSend;
             XMLHttpRequest.prototype.setRequestHeader =
-                this.originalXHRSetHeader;
+                this.originals.xhrSetHeader;
 
             this.active = false;
 
-            console.log("[NetworkLogger] Stopped.");
-        },
-
-        clear() {
-            this.requests = [];
-            console.clear();
-            console.log("[NetworkLogger] Request history cleared.");
-        },
-
-        getRequests() {
-            return this.requests;
+            console.log("[NetworkMonitor] Stopped.");
         }
     };
 
-    window.NetworkLogger = NetworkLogger;
+    window.NetworkMonitor = NetworkMonitor;
 
-    console.log("NetworkLogger loaded successfully.");
-    console.log("Use NetworkLogger.start() to begin.");
+    console.log("[NetworkMonitor] Loaded successfully.");
+    console.log("Use NetworkMonitor.start() to begin.");
 })();
