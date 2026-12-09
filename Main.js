@@ -122,7 +122,17 @@
 
             console.groupEnd();
 
+            // Run the custom callback for every matching request.
+            try {
+                this.onNetworkRequest(entry.requestPayload, entry);
+            } catch (error) {
+                console.error("[NetworkMonitor] onNetworkRequest error:", error);
+            }
+
             return entry;
+        },
+        onNetworkRequest(payload, request) {
+            console.log(payload)
         },
 
         async getFetchBody(input, init) {
@@ -421,5 +431,7 @@
     window.NetworkMonitor = NetworkMonitor;
 
     console.log("[NetworkMonitor] Loaded successfully.");
-    console.log("Use NetworkMonitor.start() to begin.");
 })();
+NetworkMonitor.start({
+    endpoints: ["https://auth.apis.classlink.com/v1/login/v3.0/authenticate?resolution=1280x800"]
+});
